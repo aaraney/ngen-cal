@@ -2,17 +2,25 @@ from __future__ import annotations
 
 import argparse
 import collections.abc
+import dataclasses
+import itertools
 import os
 import pathlib
 import shutil
 import types
-import typing
 
 import pandas as pd
+import typing_extensions as typing
 import yaml
+from ngen.config import realization
 
 from ngen.cal import _plugin_system as plugin_system
 from ngen.cal import configuration
+
+if typing.TYPE_CHECKING:
+    import numpy as np
+    import numpy.typing as npt
+    from ngen.config.formulation import Formulation
 
 
 class Args(argparse.Namespace):
@@ -131,8 +139,6 @@ if typing.TYPE_CHECKING:
 
 # TODO: need a transformation
 
-mealpy.FloatVar
-
 
 def find_eval_feature(
     hydrofabric: pathlib.Path, eval_feature: str | None
@@ -170,30 +176,442 @@ def read_realization(realization: pathlib.Path) -> mod_realization.NgenRealizati
 # max: float
 # init: float
 
-import dataclasses
 
-
-@dataclasses.dataclass(slots=True, frozen=True)
-class ParameterKey:
-    key: str
-
-
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class Global:
-    pass
+    @classmethod
+    def as_str(cls) -> str:
+        return "global"
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
+class Explicit:
+    @classmethod
+    def as_str(cls) -> str:
+        return "explicit"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class Divide:
     value: str
 
+    def as_str(self) -> str:
+        return self.value
 
-Target = Global | Divide
+
+Zone = Global | Explicit | Divide
 
 
-class ParameterIndex(typing.NamedTuple):
-    key: ParameterKey
-    target: Target
+def parse_zone(value: str) -> Zone:
+    if value.strip().lower() == Global.as_str():
+        return Global()
+    if value.strip().lower() == Explicit.as_str():
+        return Explicit()
+    return Divide(value=value)
+
+
+def test_target() -> None:
+    target: Zone = Global()
+    match target:
+        case Global():
+            ...
+        case Divide(value=value):
+            print(value)
+
+
+from ngen.cal import parameter as mod_parameter
+
+# distinguish between dvs and mvs
+# create mapping from dvs to mvs
+# create mealpy dvs
+# mapping from mealpy dvs to our repr
+# apply mappings
+# create realization from mvs
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class VariableID:
+    model: str
+    name: str
+    zone: Zone
+
+    _id_str_delim: typing.ClassVar[str] = "::"
+
+    def as_id_str(self) -> str:
+        return f"{self.zone.as_str()}{self._id_str_delim}{self.model}{self._id_str_delim}{self.name}"
+
+    @classmethod
+    def from_id_str(cls, value: str) -> typing.Self:
+        try:
+            zone, model, name = value.split(cls._id_str_delim, 2)
+        except ValueError:
+            raise ValueError(
+                f"invalid id, {value!r}. expected 2 {cls._id_str_delim!r} delimiters"
+            ) from None
+        return cls(name=name, model=model, zone=parse_zone(zone))
+
+    def with_value(self, value: float) -> ModelVariableValue:
+        return ModelVariableValue(
+            model=self.model,
+            name=self.name,
+            zone=self.zone,
+            value=value,
+        )
+
+
+@dataclasses.dataclass
+class Variable:
+    model: str
+    parameter: mod_parameter.Parameter
+    zone: Zone
+
+    @property
+    def id(self) -> VariableID:
+        return VariableID(model=self.model, name=self.name, zone=self.zone)
+
+    @property
+    def name(self) -> str:
+        return self.parameter.name
+
+    @property
+    def min(self) -> float:
+        return self.parameter.min
+
+    @property
+    def max(self) -> float:
+        return self.parameter.max
+
+    @property
+    def init(self) -> float:
+        return self.parameter.init
+
+    @property
+    def scope(self) -> mod_parameter.Scope:
+        return self.parameter.scope
+
+    def with_value(self, value: float) -> ModelVariableValue:
+        return ModelVariableValue(
+            model=self.model,
+            name=self.name,
+            zone=self.zone,
+            value=value,
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ModelVariableValue:
+    model: str
+    name: str
+    zone: Zone
+    value: float
+
+    @property
+    def id(self) -> VariableID:
+        return VariableID(
+            model=self.model,
+            name=self.name,
+            zone=self.zone,
+        )
+
+
+def update_module(module: Formulation, parameter: ModelVariableValue) -> bool:
+    from ngen.config.multi import MultiBMI
+    from pydantic import BaseModel
+
+    def update_model_params(m: Formulation) -> None:
+        if m.params.model_params is None:
+            m.params.model_params = {}  # ty: ignore[invalid-assignment]
+
+        if isinstance(m.params.model_params, BaseModel):
+            # NOTE: while correct, this may be a breaking change.
+            cls = type(m.params.model_params)
+            data = m.params.model_params.dict(by_alias=True, exclude_none=True)
+            data[parameter.name] = parameter.value
+            m.params.model_params = cls.parse_obj(data)  # ty: ignore[invalid-assignment]
+        else:
+            m.params.model_params[parameter.name] = parameter.value  # ty: ignore[invalid-assignment]
+
+    if isinstance(module, MultiBMI):
+        for m in module.modules:
+            if m.params.model_name != parameter.model:
+                continue
+            update_model_params(m)
+            return True
+        return False
+
+    update_model_params(module)
+    return True
+
+
+# FIXME: remove
+def todo() -> typing.Never:
+    raise RuntimeError("todo")
+
+
+def write_objective_log() -> None:
+    todo()
+
+
+def write_best_params() -> None:
+    todo()
+
+
+def write_parameters_log(path: pathlib.Path, new: pd.DataFrame, iteration: int) -> None:
+    old = pd.read_parquet(path)
+    updated = update_parameters_log(old, new, iteration)
+    updated.to_parquet(path)
+
+
+def update_parameters_log(
+    old: pd.DataFrame, new: pd.DataFrame, iteration: int
+) -> pd.DataFrame:
+    import warnings
+
+    if new.empty:
+        return old
+    join_cols = ["model", "param"]
+    df = old if not old.empty else pd.DataFrame(columns=join_cols)  # ty: ignore[invalid-argument-type]
+    # NOTE: this is a str _not_ an int
+    col_name = str(iteration)
+    new = new.rename(columns={"value": col_name})
+    # SAFETY: in the case of restart, we may be trying to insert a column
+    # that already exists. if that is the case, drop the previously
+    # recorded column in favor of the new one. they should be equal,
+    # but we cannot guarantee that. e.g. a non-deterministic derived
+    # parameter.
+    if col_name in df:
+        if not (df[col_name] == new[col_name]).all():
+            previous_values = df[[*join_cols, col_name]].to_string(index=False)
+            new_values = new[[*join_cols, col_name]].to_string(index=False)
+            warnings.warn(
+                f"BMI parameter values for iteration {col_name} "
+                f"in already exist and differ from the newly "
+                f"computed values; overwriting the previously recorded "
+                f"column. This can occur on restart. e.g. a non-deterministic "
+                f"derived parameters. Ensure this behavior is intended.\n"
+                f"Previous values:\n"
+                f"{previous_values}\n"
+                f"New values:\n"
+                f"{new_values}",
+                stacklevel=2,
+            )
+        df = df.drop(columns=[col_name])
+    return df.merge(new, on=join_cols, how="outer")
+
+
+def create_parameters_dataframe(
+    parameters: typing.Iterable[ModelVariableValue],
+) -> pd.DataFrame:
+    # TODO: add support for zones
+    rows = []
+    for parameter in parameters:
+        rows.append(
+            {
+                "model": parameter.model,
+                "param": parameter.name,
+                "value": parameter.value,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def update_config(
+    realization: realization.NgenRealization,
+    parameters: typing.Iterable[ModelVariableValue],
+) -> None:
+    def global_formulation() -> Formulation:
+        return realization.global_config.formulations[0]
+
+    def catchment_formulation(id: str) -> Formulation:
+        assert realization.catchments is not None, (
+            "catchment specific realization not present. verify your realization is correctly configured."
+        )
+        return realization.catchments[id].formulations[0]
+
+    for parameter in parameters:
+        match parameter.zone:
+            case Global():
+                mod = global_formulation()
+                if not update_module(mod, parameter):
+                    raise RuntimeError(
+                        f"realization update failure; failed to set parameter: {parameter.zone.as_str()} {parameter.model!r} {parameter.name!r}"
+                    )
+
+            case _:
+                raise RuntimeError(
+                    f"unsupported zone: {parameter.zone.as_str()!r}; only 'global' zones are currently supported"
+                )
+
+
+@dataclasses.dataclass
+class ParameterLookup:
+    _decision_variables: dict[VariableID, Variable] = dataclasses.field(
+        init=False, default_factory=dict
+    )
+    _derived_model_variables: dict[VariableID, Variable] = dataclasses.field(
+        init=False, default_factory=dict
+    )
+
+    @property
+    def decision_variables(self) -> typing.Mapping[VariableID, Variable]:
+        return self._decision_variables
+
+    @property
+    def derived_model_variables(self) -> typing.Mapping[VariableID, Variable]:
+        return self._derived_model_variables
+
+    def initial_values(self) -> list[float]:
+        return [var.init for var in self.decision_variables.values()]
+
+    def decode_mealpy_solution(
+        self,
+        solution: dict[str, float | npt.NDArray[np.float64]],
+    ) -> typing.Iterable[ModelVariableValue]:
+        for key, var_value in solution.items():
+            var_id = VariableID.from_id_str(key)
+            assert isinstance(var_value, np.floating), (
+                f"I think this should be a numpy float? {type(var_value)=} {var_value=}"
+            )
+            var_value = float(var_value)
+            yield var_id.with_value(var_value)
+
+    def apply_mealpy_solution(
+        self, solution: dict[str, float | npt.NDArray[np.float64]]
+    ) -> typing.Iterable[ModelVariableValue]:
+
+        for zone, group_solution in itertools.groupby(
+            ((VariableID.from_id_str(key), value) for key, value in solution.items()),
+            key=lambda var_value: var_value[0].zone,
+        ):
+            zone_solutions: dict[VariableID, float] = {}
+            # collect solutions by name
+            for var_id, var_value in group_solution:
+                # TODO: remove?
+                assert isinstance(var_value, np.floating), (
+                    f"I think this should be a numpy float? {type(var_value)=} {var_value=}"
+                )
+                var_value = float(var_value)
+                zone_solutions[var_id] = var_value
+
+            applied = apply_transforms(
+                zone_solutions,
+                itertools.chain(
+                    self.decision_variables.values(),
+                    self.derived_model_variables.values(),
+                ),
+                zone,
+            )
+
+            for var_id, var_value in applied.items():
+                yield var_id.with_value(var_value)
+
+    def as_mealpy_vars(self) -> list[mealpy.FloatVar]:
+        return [
+            mealpy.FloatVar(name=key.as_id_str(), lb=var.min, ub=var.max)
+            for key, var in self.decision_variables.items()
+        ]
+
+    @classmethod
+    def from_parameters(
+        cls,
+        parameters: typing.Mapping[str, mod_parameter.Parameters],
+    ) -> typing.Self:
+
+        def create_mapping(
+            input: dict[str, mod_parameter.Parameters],
+        ) -> dict[VariableID, Variable]:
+            out = {}
+            # TODO: impl zone feature
+            zone: typing.Final = Global()
+            for model, variables in input.items():
+                for variable in variables:
+                    var_id = VariableID(model=model, name=variable.name, zone=zone)
+                    var = Variable(model=model, parameter=variable, zone=zone)
+                    out[var_id] = var
+            return out
+
+        decision_variables, derived_variables = (
+            mod_ngen._split_calibrated_and_derived_parameters(parameters)
+        )
+
+        this = cls()
+        this._decision_variables.update(create_mapping(decision_variables))
+        this._derived_model_variables.update(create_mapping(derived_variables))
+        return this
+
+
+@dataclasses.dataclass(slots=True)
+class SetParameter:
+    value: float
+    param: mod_parameter.Parameter
+
+
+ParameterValues = dict[VariableID, float]
+SetParameters = dict[VariableID, SetParameter]
+UnsetParameters = dict[VariableID, mod_parameter.Parameter]
+
+
+def apply_transforms(
+    values: ParameterValues,
+    params: typing.Iterable[Variable],
+    zone: Zone,
+) -> ParameterValues:
+    out: ParameterValues = {}
+    filtered_params = (p for p in params if p.zone == zone)
+    set_params, unset_params = parameters(values, filtered_params)
+    for name, param in set_params.items():
+        # skip calibration only parameters
+        if param.param.scope == mod_parameter.Scope.Cal:
+            continue
+        # TODO: fix this
+        assert False, "TODO: expect to fail here"
+        value = param.param.apply_transform(set_params)
+        out[name] = value
+
+    for name, param in unset_params.items():
+        assert param.scope != mod_parameter.Scope.Cal, (
+            f"invariant: cal scoped parameter. {name}"
+        )
+        # TODO: fix this
+        assert False, "TODO: expect to fail here"
+        value = param.apply_transform(set_params)
+        out[name] = value
+    return out
+
+
+def parameters(
+    values: ParameterValues,
+    params: typing.Iterable[Variable],
+) -> tuple[SetParameters, UnsetParameters]:
+    values = values.copy()
+    set_params: SetParameters = {}
+    unset_params: UnsetParameters = {}
+    for param in params:
+        value = values.pop(param.id, None)
+        if param.scope == mod_parameter.Scope.Bmi:
+            assert value is None, (
+                f"invariant: bmi scoped parameter in param scoped context. {param.name}"
+            )
+            unset_params[param.id] = param.parameter
+            continue
+
+        assert value is not None, (
+            f"invariant: tracked parameter not present. expected: {param.name}"
+        )
+        set_params[param.id] = SetParameter(value=value, param=param.parameter)
+
+    # parameters that we don't 'calibrate' / track but are present.
+    # note, their scope is 'bmi'.
+    for var_id, value in values.items():
+        param = mod_parameter.Parameter(
+            param=var_id.name,
+            min=value,
+            max=value,
+            init=value,
+            scope=mod_parameter.Scope.Bmi,
+        )
+        set_params[var_id] = SetParameter(value=value, param=param)
+    return set_params, unset_params
 
 
 def setup_problem(model: configuration.Model) -> mealpy.Problem:
@@ -296,8 +714,10 @@ def main(args: collections.abc.Iterable[str] | None = None) -> None:
 
     # TODO: handle restart
     problem = setup_problem(model)
+    # NOTE: maybe something like this?
+    starting_solutions = problem.starting_solutions()
     optimizer = setup_optimizer(general)
-    optimizer.solve(problem)
+    optimizer.solve(problem, starting_solutions=starting_solutions)
     # validation()
 
 
@@ -388,3 +808,41 @@ class ModelPluginDispatcher:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# for now, use "strategy" as "default_param_zone"
+# default_param_zone: global | independent | ...
+# params:
+#   model:
+#     p:
+#       scope: model | optimization | both
+#       zone: global      # one p
+#       zone: independent #   n p's
+#       zone:
+#         - cat-1
+#         - cat-2
+#     q:
+#       zone:
+#         - cat-1
+#         - cat-3
+#
+
+# optimizer
+# zone::model::p
+# ex:
+# global::model::p
+# cat-12::model::p # independent
+# explicit::model::p
+#
+#
+# ngen
+
+# NOTE: eventually want something like:
+# default_param_zone: global | independent | ...
+# dvs:
+#   {name}:
+#     min, max, init, zone
+#     map:
+#      - model: {name}
+#        param: {name}
+#        transform:  {fn}
