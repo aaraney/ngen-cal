@@ -2,18 +2,23 @@ from __future__ import annotations
 
 import argparse
 import collections.abc
+import contextlib
 import dataclasses
 import itertools
 import os
 import pathlib
+import queue
 import shutil
 import types
 
+import mealpy
 import pandas as pd
 import typing_extensions as typing
 import yaml
 from ngen.config import realization
 
+# NOTE: exception to the import rule b.c. its used so often.
+from ngen.cal._logging import log
 from ngen.cal import _plugin_system as plugin_system
 from ngen.cal import configuration
 
@@ -79,7 +84,7 @@ def initialize_plugins(
     plugins: list[typing.Callable | types.ModuleType],
 ) -> plugin_system.PluginManager:
     plugin_manager = plugin_system.setup_plugin_manager(plugins)
-    print(loaded_plugins_as_str(plugin_manager))
+    log.info(loaded_plugins_as_str(plugin_manager))
     return plugin_manager
 
 
@@ -98,9 +103,6 @@ def loaded_plugins_as_str(pm: plugin_system.PluginManager) -> str:
         plugins.append(name)
 
     return f"Plugins Loaded: {', '.join(plugins)}"
-
-
-import mealpy
 
 
 def setup_model_plugins(plugins: list[typing.Callable]) -> ModelPluginDispatcher:
@@ -444,7 +446,7 @@ def update_config(
 
 
 @dataclasses.dataclass
-class ParameterLookup:
+class SearchSpace:
     _decision_variables: dict[VariableID, Variable] = dataclasses.field(
         init=False, default_factory=dict
     )
@@ -614,6 +616,251 @@ def parameters(
     return set_params, unset_params
 
 
+def find_workdir(parent: pathlib.Path) -> list[pathlib.Path]:
+    return list(parent.glob("*_ngen_*_worker"))
+
+
+def find_or_create_restart_workdir(parent: pathlib.Path) -> pathlib.Path:
+    import warnings
+
+    workdirs = find_workdir(parent)
+    if len(workdirs) > 1:
+        warnings.warn(
+            "More than one existing workdir, cannot restart", UserWarning, stacklevel=2
+        )
+    elif len(workdirs) == 1:
+        return workdirs[0]
+    return create_workdir(parent)
+
+
+def create_workdir(parent: pathlib.Path | None = None) -> pathlib.Path:
+    import datetime
+    import tempfile
+
+    # a little hacky... create tmpdir really for the name only
+    # remove it, then create it with normal permissions
+    workdir = pathlib.Path(
+        tempfile.mkdtemp(
+            dir=parent,
+            prefix=f"{datetime.datetime.now().strftime('%Y%m%d%H%M')}_ngen_",
+            suffix="_worker",
+        )
+    ).resolve()
+    shutil.rmtree(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    return workdir
+
+
+def ngen_log_path(workdir: pathlib.Path) -> pathlib.Path:
+    return workdir / "ngen.log"
+
+
+class WorkDir:
+    def __init__(
+        self,
+        pool: WorkDirPool,
+        path: pathlib.Path,
+        clean_on_release: bool = False,
+    ) -> None:
+        import weakref
+
+        self._path = path
+        # Runs pool.release(path) once: on release(), or when this object is collected.
+        self._finalizer = weakref.finalize(
+            self, pool._release, path, clean=clean_on_release
+        )
+
+    @property
+    def path(self) -> pathlib.Path:
+        if not self._finalizer.alive:
+            raise RuntimeError("workdir used after release")
+        return self._path
+
+    def release(self) -> None:
+        self._finalizer()
+
+    def __enter__(self) -> typing.Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+@dataclasses.dataclass
+class WorkDirPool:
+    base_dir: pathlib.Path = pathlib.Path(".")
+
+    _queue: queue.Queue[pathlib.Path] = dataclasses.field(default_factory=queue.Queue)
+
+    def __post_init__(self) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def new(
+        cls,
+        parent: pathlib.Path = pathlib.Path("."),
+        size: int = 1,
+    ) -> typing.Self:
+        self = cls(base_dir=parent)
+        for _ in range(size):
+            workdir = create_workdir(self.base_dir)
+            self._queue.put(workdir)
+        return self
+
+    @classmethod
+    def from_restart(
+        cls,
+        parent: pathlib.Path = pathlib.Path("."),
+        size: int = 1,
+    ) -> typing.Self:
+        workdir = find_or_create_restart_workdir(parent)
+        self = cls(base_dir=parent)
+        self._queue.put(workdir)
+        for _ in range(size - 1):
+            workdir = create_workdir(self.base_dir)
+            self._queue.put(workdir)
+        return self
+
+    def acquire(
+        self,
+        timeout: float | None = None,
+        clean_on_release: bool = False,
+    ) -> WorkDir:
+        path = self._queue.get(timeout=timeout)
+        return WorkDir(self, path, clean_on_release=clean_on_release)
+
+    def _release(self, path: pathlib.Path, clean: bool = False) -> None:
+        if clean:
+            for item in path.iterdir():
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+        self._queue.put(path)
+
+
+@typing.final
+class NgenProblem(mealpy.Problem):
+    def __init__(
+        self,
+        search_space: SearchSpace,
+        realization_path: pathlib.Path,
+        realization: realization.NgenRealization,
+        workdir: pathlib.Path,
+        plugins: ModelPluginDispatcher,
+        eval_nexus: hypy.Nexus,
+        cmd: list[str],
+        eval_range: tuple[datetime.datetime, datetime.datetime],
+        objective_fn: typing.Callable[[pd.Series, pd.Series], float],
+        obs: pd.Series,
+        minmax: str = "min",
+        restart: bool = False,
+        workers: int = 1,
+        **kwargs,
+    ) -> None:
+
+        self._realization = realization
+        # FIXME: messy
+        self._realization_path = realization_path
+
+        # TODO: move to setup phase
+        if restart:
+            self._workdirs = WorkDirPool.from_restart(workdir, workers)
+        else:
+            self._workdirs = WorkDirPool.new(workdir, workers)
+
+        # FIXME: starting to get messy
+        self._plugins = plugins
+        self._eval_nexus = eval_nexus
+
+        self._search_space = search_space
+        bounds = self._search_space.as_mealpy_vars()
+
+        self._cmd = cmd
+        self._eval_range = eval_range
+        self._objective_fn = objective_fn
+        self._obs = obs
+
+        super().__init__(bounds=bounds, minmax=minmax, **kwargs)
+
+    def initial_solution(self) -> list[float]:
+        return self._search_space.initial_values()
+
+    @typing.override
+    def obj_func(self, solution: np.ndarray) -> float:
+        import itertools
+
+        s1, s2 = itertools.tee(self._search_space.decode_mealpy_solution(solution))
+
+        realization = self._realization.copy(deep=True)
+        update_config(realization, s1)
+
+        with self._workdirs.acquire() as workdir:
+            with open(workdir.path / self._realization_path.name) as fp:
+                fp.write(realization.json(by_alias=True, exclude_none=True))
+
+            run_command(self._cmd, workdir.path)
+            # TODO:
+            sim = self._plugins.ngen_cal_model_output(self._eval_nexus)
+            value = calculate_objective_function(
+                sim, self._obs, self._objective_fn, self._eval_range
+            )
+
+            # NOTE: likely should put this on its own thread
+            new = create_parameters_dataframe(s2)
+            write_parameters_log
+            write_best_params
+            write_objective_log
+
+            # NOTE: need some way to get the iteration
+            self._plugins.ngen_cal_model_iteration_finish
+
+        return value
+
+
+def run_command(
+    cmd: list[str], workdir: pathlib.Path, log_file: pathlib.Path | None = None
+):
+    """default log_file location used if log_file is not provided"""
+    import subprocess
+
+    if log_file is None:
+        log_file = ngen_log_path(workdir)
+    with open(log_file, "a+") as fp:
+        # TODO: check if shell really needs to be on
+        subprocess.check_call(cmd, stdout=fp, stderr=fp, shell=True, cwd=workdir)
+
+
+def calculate_objective_function(
+    simulated_hydrograph: pd.Series,
+    observed_hydrograph: pd.Series,
+    objective: typing.Callable[[pd.Series, pd.Series], float],
+    eval_range: tuple[datetime.datetime, datetime.datetime] | None = None,
+) -> float:
+    df = pd.merge(
+        simulated_hydrograph,
+        observed_hydrograph,
+        left_index=True,
+        right_index=True,
+    )
+    if eval_range:
+        df = df.loc[eval_range[0] : eval_range[1]]
+    if df.empty:
+        lines = ["Cannot compute objective function, do time indicies align?"]
+        if eval_range:
+            lines.append(f"eval range: [{eval_range[0]!s} : {eval_range[1]!s}]")
+        lines.extend(
+            (
+                f"sim interval: [{simulated_hydrograph.index.min()!s} : {simulated_hydrograph.index.max()!s}]",
+                f"obs interval: [{observed_hydrograph.index.min()!s} : {observed_hydrograph.index.max()!s}]",
+            )
+        )
+        log.warning("\n\t".join(lines))
+
+    # Evaluate custom objective function providing simulated, observed series
+    return objective(df["obs_flow"], df["sim_flow"])
+
+
 def setup_problem(model: configuration.Model) -> mealpy.Problem:
     from ngen.cal.ngen import NgenUniform
 
@@ -621,11 +868,13 @@ def setup_problem(model: configuration.Model) -> mealpy.Problem:
     # read realization
     # find_evaluation_feature
     # get_obs
+    # setup_parameters
+    # update_realization
 
     # still lacking...
-    # setup_parameters
     # setup_workdir
-    # update_realization
+    # logging
+    # restart
 
     match inner := model.model:
         case NgenUniform():
@@ -662,20 +911,9 @@ def setup_problem(model: configuration.Model) -> mealpy.Problem:
 
             # TODO: what to do if there are no parameters?
             # TODO: come up with a way to 'namespace' parameters
-            # overall idea: map a parameter from the space into a realization
-            # use cases so far:
-            # global parameter: applied in global section, or equally, to all divides.
-            # TODO: in the future, will need some collection of divides 'in the simulation'
-            #       for example, the 'independent' calibration strategy
-            if inner.params:
-                params, derived_params = (
-                    mod_ngen._split_calibrated_and_derived_parameters(inner.params)
-                )
-
-            # NOTE: not sure if we really need this anymore.
-            # I think this is where we will transform the parameter space into
-            # one that is compatible with `mealpy`.
-            params_df = mod_ngen._params_as_df(params)
+            # TODO: implement zones
+            # if inner.params:
+            search_space = SearchSpace.from_parameters(inner.params)
 
 
 def setup_optimizer(general: configuration.General) -> mealpy.Optimizer:
@@ -683,7 +921,12 @@ def setup_optimizer(general: configuration.General) -> mealpy.Optimizer:
 
     match strategy := general.strategy:
         case Estimation(algorithm=Algorithm.dds):
-            ...
+            from ngen.cal import dds
+
+            parameters = strategy.parameters or {}
+            # TODO: extract parameter information from type signature for errors / warnings / validation
+            # TODO: move all
+            return dds.OriginalDDS(epoch=general.iterations, **parameters)
         case Estimation(algorithm=Algorithm.pso):
             from mealpy import PSO
 
