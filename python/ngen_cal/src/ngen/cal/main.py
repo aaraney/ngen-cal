@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import argparse
 import collections.abc
-import contextlib
 import dataclasses
+import io
 import itertools
 import os
 import pathlib
@@ -17,10 +17,11 @@ import typing_extensions as typing
 import yaml
 from ngen.config import realization
 
-# NOTE: exception to the import rule b.c. its used so often.
-from ngen.cal._logging import log
 from ngen.cal import _plugin_system as plugin_system
 from ngen.cal import configuration
+
+# NOTE: exception to the import rule b.c. its used so often.
+from ngen.cal._logging import log
 
 if typing.TYPE_CHECKING:
     import numpy as np
@@ -167,18 +168,6 @@ def read_realization(realization: pathlib.Path) -> mod_realization.NgenRealizati
     return mod_realization.NgenRealization.parse_file(realization)
 
 
-# TODO: setup_parameters
-# needs:
-
-# key:     model name
-# target: 'global'; divide(s)
-# name:
-# scope: Scope = Scope.Both
-# min:
-# max: float
-# init: float
-
-
 @dataclasses.dataclass(frozen=True, slots=True)
 class Global:
     @classmethod
@@ -222,13 +211,6 @@ def test_target() -> None:
 
 
 from ngen.cal import parameter as mod_parameter
-
-# distinguish between dvs and mvs
-# create mapping from dvs to mvs
-# create mealpy dvs
-# mapping from mealpy dvs to our repr
-# apply mappings
-# create realization from mvs
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -350,27 +332,117 @@ def todo() -> typing.Never:
     raise RuntimeError("todo")
 
 
-def write_objective_log() -> None:
-    todo()
+def _pool_base_or_path(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    if isinstance(workdir, WorkDirPool):
+        return workdir.base_dir
+    return workdir
 
 
-def write_best_params() -> None:
-    todo()
+def path_model_variables_log(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(workdir) / "ngen_cal_bmi_parameter_df_state.parquet"
 
 
-def write_parameters_log(path: pathlib.Path, new: pd.DataFrame, iteration: int) -> None:
+def path_decision_variables_log(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(workdir) / "ngen_cal_parameter_df_state.parquet"
+
+
+def path_objective_log(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(workdir) / "objective_log.txt"
+
+
+def path_best_params(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(workdir) / "best_params.txt"
+
+
+def _update_objective_log(writer: io.TextIOBase, iteration: int, score: float) -> None:
+    writer.write(f"{iteration}, {score}\n")
+
+
+def update_objective_log(
+    workdir: pathlib.Path | WorkDirPool, iteration: int, score: float
+) -> None:
+    with open(path_objective_log(workdir), "a+") as fp:
+        _update_objective_log(fp, iteration, score)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class BestScore:
+    current_iteration: int
+    best_iteration: int
+    best_iteration_score: float
+
+
+def _write_best_params(writer: io.TextIOBase, score: BestScore) -> None:
+    writer.write(
+        f"{score.current_iteration}\n"
+        f"{score.best_iteration}\n"
+        f"{score.best_iteration_score}\n"
+    )
+
+
+def write_best_params(workdir: pathlib.Path | WorkDirPool, score: BestScore) -> None:
+    with open(path_best_params(workdir), "w+") as fp:
+        _write_best_params(fp, score)
+
+
+def _read_best_params(reader: io.TextIOBase) -> BestScore:
+    current_iter, best_iter, best_iter_score = reader.readlines(3)
+    return BestScore(
+        current_iteration=int(current_iter),
+        best_iteration=int(best_iter),
+        best_iteration_score=float(best_iter_score),
+    )
+
+
+def _read_objective_log(reader: io.TextIOWrapper) -> pd.DataFrame:
+    return pd.read_csv(reader, header=None, names=["iteration", "value"])
+
+
+def read_model_variables_log(path: pathlib.Path | WorkDirPool) -> pd.DataFrame:
+    return pd.read_parquet(path_model_variables_log(path))
+
+
+def read_decision_variables_log(path: pathlib.Path | WorkDirPool) -> pd.DataFrame:
+    return pd.read_parquet(path_decision_variables_log(path))
+
+
+def update_decision_variables_log(path: pathlib.Path | WorkDirPool) -> pd.DataFrame:
+    return pd.read_parquet(path_decision_variables_log(path))
+
+
+# updated = update_parameters_log(old, new, iteration)
+# updated.to_parquet(path)
+
+
+def _write_parameters_log(
+    path: pathlib.Path, new: pd.DataFrame, iteration: int
+) -> None:
     old = pd.read_parquet(path)
-    updated = update_parameters_log(old, new, iteration)
+    updated = update_model_variables_log(old, new, iteration)
     updated.to_parquet(path)
 
 
-def update_parameters_log(
+def write_parameters_log(pool: WorkDirPool, new: pd.DataFrame, iteration: int) -> None:
+    # update_parameters_log(
+    # pool.base_dir
+    ...
+
+
+def update_model_variables_log(
+    path: pathlib.Path | WorkDirPool, new: pd.DataFrame, iteration: int
+) -> pd.DataFrame:
+    old = read_model_variables_log(path)
+    return _update_model_variables_log(old, new, iteration)
+
+
+def _update_model_variables_log(
     old: pd.DataFrame, new: pd.DataFrame, iteration: int
 ) -> pd.DataFrame:
     import warnings
 
     if new.empty:
         return old
+    # TODO: add zone
     join_cols = ["model", "param"]
     df = old if not old.empty else pd.DataFrame(columns=join_cols)  # ty: ignore[invalid-argument-type]
     # NOTE: this is a str _not_ an int
@@ -746,28 +818,22 @@ class NgenProblem(mealpy.Problem):
         search_space: SearchSpace,
         realization_path: pathlib.Path,
         realization: realization.NgenRealization,
-        workdir: pathlib.Path,
+        workdir_pool: WorkDirPool,
         plugins: ModelPluginDispatcher,
         eval_nexus: hypy.Nexus,
         cmd: list[str],
-        eval_range: tuple[datetime.datetime, datetime.datetime],
-        objective_fn: typing.Callable[[pd.Series, pd.Series], float],
-        obs: pd.Series,
-        minmax: str = "min",
+        objective_fn: typing.Callable[[pd.Series], float],
+        optimizer: mealpy.Optimizer,
+        minmax: typing.Literal["min", "max"] = "min",
         restart: bool = False,
         workers: int = 1,
         **kwargs,
     ) -> None:
+        self._optimizer = optimizer
 
         self._realization = realization
         # FIXME: messy
         self._realization_path = realization_path
-
-        # TODO: move to setup phase
-        if restart:
-            self._workdirs = WorkDirPool.from_restart(workdir, workers)
-        else:
-            self._workdirs = WorkDirPool.new(workdir, workers)
 
         # FIXME: starting to get messy
         self._plugins = plugins
@@ -777,13 +843,13 @@ class NgenProblem(mealpy.Problem):
         bounds = self._search_space.as_mealpy_vars()
 
         self._cmd = cmd
-        self._eval_range = eval_range
+        self._workdir_pool = workdir_pool
         self._objective_fn = objective_fn
         self._obs = obs
 
         super().__init__(bounds=bounds, minmax=minmax, **kwargs)
 
-    def initial_solution(self) -> list[float]:
+    def starting_solutions(self) -> list[float]:
         return self._search_space.initial_values()
 
     @typing.override
@@ -795,22 +861,21 @@ class NgenProblem(mealpy.Problem):
         realization = self._realization.copy(deep=True)
         update_config(realization, s1)
 
-        with self._workdirs.acquire() as workdir:
+        with self._workdir_pool.acquire() as workdir:
             with open(workdir.path / self._realization_path.name) as fp:
                 fp.write(realization.json(by_alias=True, exclude_none=True))
 
             run_command(self._cmd, workdir.path)
+
             # TODO:
             sim = self._plugins.ngen_cal_model_output(self._eval_nexus)
-            value = calculate_objective_function(
-                sim, self._obs, self._objective_fn, self._eval_range
-            )
+            value = self._objective_fn(sim)
 
-            # NOTE: likely should put this on its own thread
+            # NOTE: consider putting this on its own thread
             new = create_parameters_dataframe(s2)
-            write_parameters_log
+            write_parameters_log(self._workdir_pool)
             write_best_params
-            write_objective_log
+            update_objective_log
 
             # NOTE: need some way to get the iteration
             self._plugins.ngen_cal_model_iteration_finish
@@ -819,8 +884,10 @@ class NgenProblem(mealpy.Problem):
 
 
 def run_command(
-    cmd: list[str], workdir: pathlib.Path, log_file: pathlib.Path | None = None
-):
+    cmd: list[str],
+    workdir: pathlib.Path,
+    log_file: pathlib.Path | None = None,
+) -> None:
     """default log_file location used if log_file is not provided"""
     import subprocess
 
@@ -831,37 +898,45 @@ def run_command(
         subprocess.check_call(cmd, stdout=fp, stderr=fp, shell=True, cwd=workdir)
 
 
-def calculate_objective_function(
-    simulated_hydrograph: pd.Series,
+def curry_objective_function(
     observed_hydrograph: pd.Series,
     objective: typing.Callable[[pd.Series, pd.Series], float],
     eval_range: tuple[datetime.datetime, datetime.datetime] | None = None,
-) -> float:
-    df = pd.merge(
-        simulated_hydrograph,
-        observed_hydrograph,
-        left_index=True,
-        right_index=True,
-    )
-    if eval_range:
-        df = df.loc[eval_range[0] : eval_range[1]]
-    if df.empty:
-        lines = ["Cannot compute objective function, do time indicies align?"]
-        if eval_range:
-            lines.append(f"eval range: [{eval_range[0]!s} : {eval_range[1]!s}]")
-        lines.extend(
-            (
-                f"sim interval: [{simulated_hydrograph.index.min()!s} : {simulated_hydrograph.index.max()!s}]",
-                f"obs interval: [{observed_hydrograph.index.min()!s} : {observed_hydrograph.index.max()!s}]",
-            )
+) -> typing.Callable[[pd.Series], float]:
+    def calculate_objective_function(simulated_hydrograph: pd.Series) -> float:
+        df = pd.merge(
+            simulated_hydrograph,
+            observed_hydrograph,
+            left_index=True,
+            right_index=True,
         )
-        log.warning("\n\t".join(lines))
+        if eval_range:
+            df = df.loc[eval_range[0] : eval_range[1]]
+        if df.empty:
+            lines = ["Cannot compute objective function, do time indicies align?"]
+            if eval_range:
+                lines.append(f"eval range: [{eval_range[0]!s} : {eval_range[1]!s}]")
+            lines.extend(
+                (
+                    f"sim interval: [{simulated_hydrograph.index.min()!s} : {simulated_hydrograph.index.max()!s}]",
+                    f"obs interval: [{observed_hydrograph.index.min()!s} : {observed_hydrograph.index.max()!s}]",
+                )
+            )
+            log.warning("\n\t".join(lines))
 
-    # Evaluate custom objective function providing simulated, observed series
-    return objective(df["obs_flow"], df["sim_flow"])
+        # Evaluate custom objective function providing simulated, observed series
+        return objective(df["obs_flow"], df["sim_flow"])
+
+    return calculate_objective_function
 
 
-def setup_problem(model: configuration.Model) -> mealpy.Problem:
+# TODO: clean up params
+def setup_problem(
+    model: configuration.Model,
+    optimizer: mealpy.Optimizer,
+    workdir: pathlib.Path,
+    n_workers: int = 1,
+) -> NgenProblem:
     from ngen.cal.ngen import NgenUniform
 
     # setup_model_plugins
@@ -872,8 +947,8 @@ def setup_problem(model: configuration.Model) -> mealpy.Problem:
     # update_realization
 
     # still lacking...
-    # setup_workdir
     # logging
+    # setup_workdir
     # restart
 
     match inner := model.model:
@@ -893,6 +968,10 @@ def setup_problem(model: configuration.Model) -> mealpy.Problem:
             # read realization
             realization = read_realization(inner.realization)
 
+            evaluation_period = determine_evaluation_period(
+                realization, inner.eval_params
+            )
+
             # find eval nexus
             assert inner.hydrofabric is not None
             eval_nexus = find_eval_feature(inner.hydrofabric, inner.eval_feature)
@@ -909,11 +988,40 @@ def setup_problem(model: configuration.Model) -> mealpy.Problem:
             )
             obs.rename("obs_flow", inplace=True)
 
+            # get eval period
+            # inner.eval_params
+            objective_function = curry_objective_function(
+                obs, inner.eval_params.objective, evaluation_period
+            )
+            target = inner.eval_params.target
+
             # TODO: what to do if there are no parameters?
             # TODO: come up with a way to 'namespace' parameters
             # TODO: implement zones
             # if inner.params:
             search_space = SearchSpace.from_parameters(inner.params)
+
+            workdir_pool = (
+                WorkDirPool.from_restart(model.workdir, n_workers)
+                if model.restart
+                else WorkDirPool.new(workdir, n_workers)
+            )
+
+
+from ngen.cal import model as mod_model
+
+
+def determine_evaluation_period(
+    realization: mod_realization.NgenRealization,
+    evaluation_options: mod_model.EvaluationOptions,
+) -> tuple[datetime.datetime, datetime.datetime]:
+    # NOTE: I don't think its ever validated that the eval time is a subset of
+    # the sim time? this should be moved up into the config validation phase.
+    # NOTE: refactor this function into a method on a different object.
+    return (
+        evaluation_options.evaluation_start or realization.time.start_time,
+        evaluation_options.evaluation_stop or realization.time.end_time,
+    )
 
 
 def setup_optimizer(general: configuration.General) -> mealpy.Optimizer:
@@ -938,11 +1046,21 @@ def setup_optimizer(general: configuration.General) -> mealpy.Optimizer:
     raise RuntimeError("unreachable")
 
 
+def setup_logging(general: configuration.General) -> None:
+    from ngen.cal._logging import configure_logging
+
+    if general.log:
+        configure_logging(general.log_level)
+
+
 def main(args: collections.abc.Iterable[str] | None = None) -> None:
     parsed = parse_args(args)
     general, model = parse_config(parsed)
 
     validate_general_config(general)
+    # setup logging as early as possible
+    setup_logging(general)
+
     validate_model_config(model)
 
     pre_calibration_general_setup(general)
@@ -958,9 +1076,8 @@ def main(args: collections.abc.Iterable[str] | None = None) -> None:
     # TODO: handle restart
     problem = setup_problem(model)
     # NOTE: maybe something like this?
-    starting_solutions = problem.starting_solutions()
     optimizer = setup_optimizer(general)
-    optimizer.solve(problem, starting_solutions=starting_solutions)
+    optimizer.solve(problem, starting_solutions=problem.starting_solutions())
     # validation()
 
 
