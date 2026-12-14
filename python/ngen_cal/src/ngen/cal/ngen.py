@@ -7,10 +7,11 @@ try: #to get literal in python 3.7, it was added to typing in 3.8
 except ImportError:
     from typing_extensions import Literal
 from pathlib import Path
-import logging
+
+# import logging
 import warnings
 #supress geopandas debug logs
-logging.disable(logging.DEBUG)
+# logging.disable(logging.DEBUG)
 import json
 import enum
 json.encoder.FLOAT_REPR = str #lambda x: format(x, '%.09f')
@@ -138,235 +139,9 @@ class NgenBase(ModelExec):
     binary: str = 'ngen'
     args: Optional[str]
 
-    #private, not validated
-    _derived_params: Optional[Mapping[str, Parameters]] = None
-    _catchments: Sequence[CalibrationCatchment] = []
-    _catchment_hydro_fabric: gpd.GeoDataFrame
-    _nexus_hydro_fabric: gpd.GeoDataFrame
-    _flowpath_hydro_fabric: gpd.GeoDataFrame
-    _x_walk: pd.Series
-
     class Config:
-        """Override configuration for pydantic BaseModel
-        """
-        underscore_attrs_are_private = True
         use_enum_values = True
         smart_union = True
-
-    def __init__(self, **kwargs):
-        #Let pydantic work its magic
-        super().__init__(**kwargs)
-        #now we work ours
-        #Make a copy of the config file, just in case
-        shutil.copy(self.realization, str(self.realization)+'_original')
-
-        self._register_default_ngen_plugins()
-
-        # Read the catchment hydrofabric data
-        if self.hydrofabric is not None:
-            hf_version = self._hf_version(self.hydrofabric)
-            if hf_version == _HFVersion.HF_2_0:
-                self._read_legacy_gpkg_hydrofabric()
-            elif hf_version == _HFVersion.HF_2_1:
-                self._read_gpkg_hydrofabric_2_1()
-            elif hf_version == _HFVersion.HF_2_2:
-                self._read_gpkg_hydrofabric_2_2()
-            elif hf_version == _HFVersion.HF_4_0:
-                self._read_gpkg_hydrofabric_4_0()
-            else:
-                raise RuntimeError("unreachable")
-        else:
-            self._read_legacy_geojson_hydrofabric()
-
-        #Read the calibration specific info
-        with open(self.realization) as fp:
-            data = json.load(fp)
-        self.ngen_realization = NgenRealization(**data)
-
-        if self.params:
-            self.params, self._derived_params = _split_calibrated_and_derived_parameters(self.params)
-
-    def _register_default_ngen_plugins(self):
-        from .ngen_hooks.ngen_output import TrouteOutput
-        from .ngen_hooks.observations import UsgsObservations
-
-        # t-route outputs
-        self._plugin_manager.register(TrouteOutput(self.routing_output))
-        # observations
-        self._plugin_manager.register(UsgsObservations())
-
-    @staticmethod
-    def _hf_version(hydrofabric: Path) -> _HFVersion:
-        """Detect HF version using table schema. Raise KeyError if unsuccessful."""
-        import sqlite3
-        connection = sqlite3.connect(hydrofabric)
-        query = "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'flow%';"
-        try:
-            cursor = connection.execute(query)
-            values = cursor.fetchall()
-            values = set(map(lambda v: v[0], values))
-        finally:
-            connection.close()
-        assert len(values) >= 2, "expect at least two table names that start with 'flow'"
-        # hydrofabric <= 2.1 use 'flowpaths' AND 'flowpath_attributes'
-        # hydrofabric >= 2.1; < 2.2 use 'flowlines' AND 'flowpath-attributes'
-        # hydrofabric >= 2.2 use 'flowpaths' AND 'flowpath-attributes'
-        # hydrofabric >= 4 has 'flowpaths' AND 'flowlines'
-        if {"flowlines", "flowpaths"}.issubset(values):
-            return _HFVersion.HF_4_0
-        elif {"flowpaths", "flowpath_attributes"} == values:
-            return _HFVersion.HF_2_0
-        elif {"flowlines", "flowpath-attributes"} == values:
-            return _HFVersion.HF_2_1
-        elif {"flowpaths", "flowpath-attributes"} == values:
-            return _HFVersion.HF_2_2
-        else:
-            raise KeyError(f"could not determine HF version. debug information: {values!s}")
-
-    def _read_gpkg_hydrofabric_4_0(self) -> None:
-        def replace_fp_with_wb(s: pd.Series) -> pd.Series:
-            """ngen.cal uses wb- as the flowpath prefix internally"""
-            # ignore if this is non-string. e.g. nexus table nexus_toid is null
-            if not pd.api.types.is_string_dtype(s):
-                return s
-            return s.str.replace("fp-", "wb-", 1)
-        # Read geopackage hydrofabric
-        self._catchment_hydro_fabric = gpd.read_file(self.hydrofabric, layer="divides")
-        self._catchment_hydro_fabric["flowpath_id"] = replace_fp_with_wb(self._catchment_hydro_fabric["flowpath_id"])
-        self._catchment_hydro_fabric.rename(
-            columns={"flowpath_toid": "toid", "flowpath_id": "id"}, inplace=True
-        )
-        self._catchment_hydro_fabric.set_index("divide_id", inplace=True)
-
-        self._nexus_hydro_fabric = gpd.read_file(self.hydrofabric, layer="nexus")
-        # hydrofabric >= 4.0 use 'nexus_id'
-        self._nexus_hydro_fabric["nexus_toid"] = replace_fp_with_wb(self._nexus_hydro_fabric["nexus_toid"])
-        self._nexus_hydro_fabric.rename(
-            columns={"nexus_id": "id", "nexus_toid": "toid"}, inplace=True
-        )
-        self._nexus_hydro_fabric.set_index("id", inplace=True)
-
-        self._flowpath_hydro_fabric = gpd.read_file(self.hydrofabric, layer="flowpaths")
-        self._flowpath_hydro_fabric["flowpath_id"] = replace_fp_with_wb(self._flowpath_hydro_fabric["flowpath_id"])
-        self._flowpath_hydro_fabric.rename(
-            columns={"flowpath_id": "id", "flowpath_toid": "toid"}, inplace=True
-        )
-        self._flowpath_hydro_fabric.set_index("id", inplace=True)
-
-        attributes = gpd.read_file(self.hydrofabric, layer="flowpath-attributes")
-        attributes["flowpath_id"] = replace_fp_with_wb(attributes["flowpath_id"])
-        # hydrofabric >= 4.0 use 'flowpath_id'
-        attributes.set_index("flowpath_id", inplace=True)
-        # like:
-        # lid-WCLN3,nwis-01152500,lid-WCLN3
-        # want: 01152500
-
-        hl_reference: pd.Series = attributes["hl_reference"]
-        has_gage = hl_reference.str.contains("nwis-")
-        split = hl_reference[has_gage].str.split(",")
-        only_gages = split.apply(
-            lambda r: [x[len("nwis-") :] for x in set(r) if x.startswith("nwis-")]
-        )
-
-        self._x_walk = only_gages.explode()
-
-    def _read_gpkg_hydrofabric_2_2(self) -> None:
-        # Read geopackage hydrofabric
-        self._catchment_hydro_fabric = gpd.read_file(self.hydrofabric, layer='divides')
-        self._catchment_hydro_fabric.set_index('divide_id', inplace=True)
-
-        self._nexus_hydro_fabric = gpd.read_file(self.hydrofabric, layer='nexus')
-        self._nexus_hydro_fabric.set_index('id', inplace=True)
-
-        # hydrofabric >= 2.2 use 'flowpaths'
-        self._flowpath_hydro_fabric = gpd.read_file(self.hydrofabric, layer='flowpaths')
-        self._flowpath_hydro_fabric.set_index('id', inplace=True)
-
-        # hydrofabric > 2.1 use 'flowpath-attributes'
-        attributes = gpd.read_file(self.hydrofabric, layer="flowpath-attributes")
-        attributes.set_index("id", inplace=True)
-
-        # hydrofabric >= 2.2 uses 'gage' instead of 'rl_gages'
-        self._x_walk = attributes.loc[attributes['gage'].notna(), 'gage']
-
-    def _read_gpkg_hydrofabric_2_1(self) -> None:
-        # Read geopackage hydrofabric
-        self._catchment_hydro_fabric = gpd.read_file(self.hydrofabric, layer='divides')
-        self._catchment_hydro_fabric.set_index('divide_id', inplace=True)
-
-        self._nexus_hydro_fabric = gpd.read_file(self.hydrofabric, layer='nexus')
-        self._nexus_hydro_fabric.set_index('id', inplace=True)
-
-        # hydrofabric > 2.1 use 'flowlines'
-        self._flowpath_hydro_fabric = gpd.read_file(self.hydrofabric, layer='flowlines')
-        self._flowpath_hydro_fabric.set_index('id', inplace=True)
-
-        # hydrofabric > 2.1 use 'flowpath-attributes'
-        attributes = gpd.read_file(self.hydrofabric, layer="flowpath-attributes")
-        attributes.set_index("id", inplace=True)
-
-        self._x_walk = pd.Series( attributes[ ~ attributes['rl_gages'].isna() ]['rl_gages'] )
-
-    def _read_legacy_gpkg_hydrofabric(self) -> None:
-        # Read geopackage hydrofabric
-        self._catchment_hydro_fabric = gpd.read_file(self.hydrofabric, layer='divides')
-        self._catchment_hydro_fabric.set_index('divide_id', inplace=True)
-
-        self._nexus_hydro_fabric = gpd.read_file(self.hydrofabric, layer='nexus')
-        self._nexus_hydro_fabric.set_index('id', inplace=True)
-
-        # hydrofabric <= 2.1 use 'flowpaths'
-        self._flowpath_hydro_fabric = gpd.read_file(self.hydrofabric, layer='flowpaths')
-        self._flowpath_hydro_fabric.set_index('id', inplace=True)
-
-        # hydrofabric <= 2.1 use 'flowpath_attributes'
-        attributes = gpd.read_file(self.hydrofabric, layer="flowpath_attributes")
-        attributes.set_index("id", inplace=True)
-
-        self._x_walk = pd.Series( attributes[ ~ attributes['rl_gages'].isna() ]['rl_gages'] )
-
-    def _read_legacy_geojson_hydrofabric(self) -> None:
-        # Legacy geojson support
-        assert self.catchments is not None, "missing geojson catchments file"
-        assert self.nexus is not None, "missing geojson nexus file"
-        assert self.crosswalk is not None, "missing crosswalk file"
-        self._catchment_hydro_fabric = gpd.read_file(self.catchments)
-        self._catchment_hydro_fabric = self._catchment_hydro_fabric.rename(columns=str.lower)
-        self._catchment_hydro_fabric.set_index('id', inplace=True)
-        self._nexus_hydro_fabric = gpd.read_file(self.nexus)
-        self._nexus_hydro_fabric = self._nexus_hydro_fabric.rename(columns=str.lower)
-        self._nexus_hydro_fabric.set_index('id', inplace=True)
-
-        self._x_walk = pd.Series(dtype=object)
-        with open(self.crosswalk) as fp:
-            data = json.load(fp)
-            for id, values in data.items():
-                gage = values.get('Gage_no')
-                if gage:
-                    if not isinstance(gage, str):
-                        gage = gage[0]
-                    if gage != "":
-                        self._x_walk[id] = gage
-
-    @property
-    def config_file(self) -> Path:
-        """Path to the configuration file for this calibration
-
-        Returns:
-            Path: to ngen realization configuration file
-        """
-        return self.realization
-
-    @property
-    def adjustables(self) -> Sequence[CalibrationCatchment]:
-        """A list of Catchments for calibration
-
-        These catchments hold information about the parameters/calibration data for that catchment
-
-        Returns:
-            Sequence[CalibrationCatchment]: A list like container of CalibrationCatchment objects
-        """
-        return self._catchments
 
     @root_validator
     def set_defaults(cls, values: dict):
@@ -389,8 +164,6 @@ class NgenBase(ModelExec):
         partitions = values.get('partitions')
         binary = values.get('binary')
         args = values.get('args')
-        catchments = values.get('catchments')
-        nexus = values.get('nexus')
         realization = values.get('realization')
         hydrofabric = values.get('hydrofabric')
 
@@ -398,8 +171,6 @@ class NgenBase(ModelExec):
         if args is None:
             if hydrofabric is not None:
                 args = f'{hydrofabric.resolve()} "all" {hydrofabric.resolve()} "all" {realization.name}'
-            else:
-                args = f'{catchments.resolve()} "all" {nexus.resolve()} "all" {realization.name}'
             values['args'] = args
         else:
             custom_args = True
@@ -413,10 +184,7 @@ class NgenBase(ModelExec):
             values['args'] = args
 
         # accept `eval_feature` from environment if not already provided
-        eval_feature = values.get('eval_feature') or os.environ.get('eval_feature')
-        if eval_feature is not None:
-            values["eval_feature"] = eval_feature
-
+        values.setdefault('eval_feature', values.get('eval_feature') or os.environ.get('eval_feature'))
         return values
 
     @root_validator(pre=True) #pre-check, don't validate anything else if this fails
@@ -440,38 +208,11 @@ class NgenBase(ModelExec):
 
     @root_validator
     def _validate_model(cls, values: dict) -> dict:
-        NgenBase._verify_hydrofabric(values)
-        realization: Optional[NgenRealization] = values.get("ngen_realization")
+        if values.get("ngen_realization") is None:
+            realization = NgenRealization.parse_file(values["realization"])
+            values["ngen_realization"] = realization
         NgenBase._verify_ngen_realization(realization)
         return values
-
-    @staticmethod
-    def _verify_hydrofabric(values: dict) -> None:
-        """
-        Verify hydrofabric information is provided either as (deprecated) GeoJSON
-        or (preferred) GeoPackage files.
-
-        Args:
-            values: root validator dictionary
-
-        Raises:
-            ValueError: If a geopackage hydrofabric or set of geojsons are not found
-
-        Returns:
-            None
-        """
-        hf: FilePath = values.get('hydrofabric')
-        cats: FilePath = values.get("catchments")
-        nex: FilePath = values.get("nexus")
-        x: FilePath = values.get("crosswalk")
-
-        if hf is None and cats is None and nex is None and x is None:
-            msg = "Must provide a geopackage input with the hydrofabric key"\
-                  "or proide catchment, nexus, and crosswalk geojson files."
-            raise ValueError(msg)
-
-        if cats is not None or nex is not None or x is not None:
-            warnings.warn("GeoJSON support will be deprecated in a future release, use geopackage hydrofabric.", DeprecationWarning)
 
     @staticmethod
     def _verify_ngen_realization(realization: Optional[NgenRealization]) -> None:
@@ -505,127 +246,8 @@ class NgenBase(ModelExec):
             params (pd.DataFrame): _description_
             id (str): _description_
         """
-        if id is None: #Update global
-            module = self.ngen_realization.global_config.formulations[0].params
-        else: #update specific catchment
-            module = self.ngen_realization.catchments[id].formulations[0].params
+        assert False, "dead code"
 
-        def build_ngen_module_param_mapping(
-            mod_name: str,
-            parameter_space: dict[str, float],
-            cal_params: Mapping[str, Parameters],
-            derived_params: Mapping[str, Parameters],
-        ) -> dict[str, float]:
-            import itertools
-            mod_calib_params = cal_params.get(mod_name, [])
-            mod_derived_params = derived_params.get(mod_name, [])
-
-            return apply_transforms(
-                parameter_space, itertools.chain(mod_calib_params, mod_derived_params)
-            )
-
-        calib_params = self.params or {}
-        derived_params = self._derived_params or {}
-
-        bmi_params: list[dict[str, str | float]] = []
-        def add_bmi_params(model_name: str, params: dict[str, float]) -> None:
-            bmi_params.extend(
-                [
-                    {"model": model_name, "param": param, "value": value}
-                    for param, value in params.items()
-                ]
-            )
-
-        groups = params.set_index('param').groupby('model')
-        if isinstance(module, MultiBMI):
-            for m in module.modules:
-                name = m.params.model_name
-                if name in groups.groups:
-                    p = groups.get_group(name)
-                    param_values = p[str(i)].to_dict()
-                    param_mapping = build_ngen_module_param_mapping(
-                        name, param_values, calib_params, derived_params
-                    )
-                    m.params.model_params = param_mapping
-                    add_bmi_params(name, param_mapping)
-
-        else:
-            name = module.model_name
-            p = groups.get_group(name)
-            param_values = p[str(i)].to_dict()
-            param_mapping = build_ngen_module_param_mapping(
-                name, param_values, calib_params, derived_params
-            )
-            module.model_params = param_mapping
-            add_bmi_params(name, param_mapping)
-
-        with open(path/self.realization.name, 'w') as fp:
-            fp.write( self.ngen_realization.json(by_alias=True, exclude_none=True, indent=4))
-
-        bmi_params_df = pd.DataFrame(bmi_params)
-        # write parameter values set over bmi to file
-        self.log_bmi_parameter_space(i, id, bmi_params_df, path)
-        # Cleanup any t-route parquet files between runs
-        # TODO this may not be _the_ best place to do this, but for now,
-        # it works, so here it be...
-        import itertools
-        to_remove = (
-            # Path(path).glob("troute_output_*.*"),
-            # Path(path).glob("flowveldepth_*.*"),
-            Path(path).glob("*NEXOUT.parquet"),
-            # ngen files
-            # Path(path).glob("cat-*.csv"),
-            # Path(path).glob("nex-*_output.csv"),
-        )
-        for file in itertools.chain(*to_remove):
-            file.unlink()
-
-    @staticmethod
-    def bmi_parameter_space_filename(id: str | None) -> Path:
-        id = id or "global"
-        return Path(f"ngen_cal_{id}_bmi_parameter_df_state.parquet")
-
-    @staticmethod
-    def log_bmi_parameter_space(
-        i: int, id: str | None, params_df: pd.DataFrame, path: Path = Path("./")
-    ):
-        """
-        DataFrame like:
-        columns: model, param, value
-        """
-        if params_df.empty:
-            return
-        join_cols = ["model", "param"]
-        path = path / NgenBase.bmi_parameter_space_filename(id)
-        df = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=join_cols)
-        # NOTE: this is a str _not_ an int
-        col_name = str(i)
-        params_df = params_df.rename(columns={"value": col_name})
-        # SAFETY: in the case of restart, we may be trying to insert a column
-        # that already exists. if that is the case, drop the previously
-        # recorded column in favor of the new one. they should be equal,
-        # but we cannot guarantee that. e.g. a non-deterministic derived
-        # parameter.
-        if col_name in df:
-            if not (df[col_name] == params_df[col_name]).all():
-                previous_values = df[join_cols + [col_name]].to_string(index=False)
-                new_values = params_df[join_cols + [col_name]].to_string(index=False)
-                warnings.warn(
-                    f"BMI parameter values for iteration {col_name} "
-                    f"in '{path.name!s}' already exist and differ from the newly "
-                    f"computed values; overwriting the previously recorded "
-                    f"column. This can occur on restart. e.g. a non-deterministic "
-                    f"derived parameters. Ensure this behavior is intended.\n"
-                    f"Parameter path: '{path!s}'\n"
-                    f"Previous values:\n"
-                    f"{previous_values}\n"
-                    f"New values:\n"
-                    f"{new_values}",
-                    stacklevel=2,
-                )
-            df = df.drop(columns=[col_name])
-        df = pd.merge(df, params_df, on=join_cols, how="outer")
-        df.to_parquet(path)
 
 class NgenExplicit(NgenBase):
 
@@ -864,23 +486,6 @@ class NgenUniform(NgenBase):
     strategy: Literal[NgenStrategy.uniform] = NgenStrategy.uniform
     params: Mapping[str, Parameters] #required in this case...
 
-    def __init__(self, **kwargs):
-        #Let pydantic work its magic
-        super().__init__(**kwargs)
-        #now we work ours
-        start_t = self.ngen_realization.time.start_time
-        end_t = self.ngen_realization.time.end_time
-
-        # find nexus and contributing catchments with associated usgs gage
-        eval_nexus = _build_gauged_hyfeatures_nexuses(self._catchment_hydro_fabric, self._nexus_hydro_fabric, self._x_walk)
-
-        if self.eval_feature:
-            eval_nexus = _find_eval_feature(self.eval_feature, eval_nexus)
-
-        if len(eval_nexus) != 1:
-            raise RuntimeError("Currently only a single nexus in the hydrfabric can be gaged, set the eval_feature key to pick one.")
-        params = _params_as_df(self.params)
-        self._catchments.append(UniformCalibrationSet(eval_nexus=eval_nexus[0], hooks=self._plugin_manager.hook, start_time=start_t, end_time=end_t, eval_params=self.eval_params, params=params))
 
 class Ngen(BaseModel, Configurable, smart_union=True):
     __root__: Union[NgenExplicit, NgenIndependent, NgenUniform] = Field(discriminator="strategy")

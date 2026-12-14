@@ -8,7 +8,8 @@ import weakref
 
 import typing_extensions as typing
 
-log = logging.getLogger("ngen_cal")
+_LOG_NAME: typing.Final = "ngen_cal"
+log = logging.getLogger(_LOG_NAME)
 """
 Application wide logger instance.
 Import and log using this.
@@ -16,11 +17,27 @@ Import and log using this.
 
 
 def configure_logging(level: str | int = logging.INFO) -> None:
+    """
+    Setup ngen.cal application logging.
+    Logs are handled on separate thread.
+    """
+    ## logging strategy:
+    # 2 handlers: stderr and file (ngen_cal.log)
+    #
+    # log:
+    # - non-ngen.cal warnings or higher in all handlers
+    # - ngen.cal {level} or higher in stderr
+    # - ngen.cal min(INFO, {level}) or higher in file
+    ROOT_HANDLER_LEVEL = logging.WARNING
+    STDERR_LOG_LEVEL = get_level(level)
+    NGEN_CAL_LOGGER_LEVEL = min(logging.INFO, STDERR_LOG_LEVEL)
+
     # NOTE: THE LEADING '~' IS INTENTIONAL!
     # handlers are initialized in sorted order.
     # we want to initialize the queue handler last.
     # '~' is the last printable character in the ascii table.
     QUEUE_HANDLER: typing.Final = "~queue_handler"
+
     logging_config: typing.Final = {
         "version": 1,
         "disable_existing_loggers": False,
@@ -36,15 +53,15 @@ def configure_logging(level: str | int = logging.INFO) -> None:
             },
         },
         "handlers": {
-            "stderr": {
+            "ngen_cal_stderr": {
                 "class": "logging.StreamHandler",
                 "stream": "ext://sys.stderr",
                 "formatter": "default",
-                "level": get_level(level),
+                "level": STDERR_LOG_LEVEL,
             },
-            "file": {
+            "ngen_cal_file": {
                 "class": "logging.handlers.RotatingFileHandler",
-                "level": "DEBUG",
+                "level": NGEN_CAL_LOGGER_LEVEL,
                 "formatter": "verbose",
                 "filename": "ngen_cal.log",
                 "maxBytes": (1 << 20) * 16,  # 16MiB
@@ -52,30 +69,36 @@ def configure_logging(level: str | int = logging.INFO) -> None:
             },
             QUEUE_HANDLER: {
                 "()": BackportQueueHandler,
-                "handlers": ["stderr", "file"],
+                "handlers": ["ngen_cal_stderr", "ngen_cal_file"],
                 "respect_handler_level": True,
             },
         },
         "loggers": {
-            "root": {
+            _LOG_NAME: {
                 "handlers": [QUEUE_HANDLER],
-                "level": "DEBUG",  # do I need to set the root level?
+                "level": NGEN_CAL_LOGGER_LEVEL,
+                # prevent double handling; don't propagate to root handler
                 "propagate": False,
-            }
+            },
+        },
+        "root": {
+            "handlers": [QUEUE_HANDLER],
+            "level": ROOT_HANDLER_LEVEL,
         },
     }
     logging.config.dictConfig(logging_config)
 
-    queue_handler = resolve_handler(QUEUE_HANDLER)
+    queue_handler = get_handler(QUEUE_HANDLER)
     queue_handler = typing.cast(BackportQueueHandler, queue_handler)
     # start background thread that handles logging.
     # the logging module's shutdown() mechanics will handle closing the thread.
     queue_handler.start()
 
 
+# TODO: (python>=3.12) drop for logging.handlers.QueueHandler
 class BackportQueueHandler(logging.handlers.QueueHandler):
     """
-    QueueHandler that owns its queue and a background listener thread.
+    Backport of python>=3.12's logging.handlers.QueueHandler.
     Must call `start()` method to start background thread.
     You can call manually `stop()` the thread.
     However, prefer the logging module's shutdown logic which calls `close()`.
@@ -93,7 +116,7 @@ class BackportQueueHandler(logging.handlers.QueueHandler):
 
         self.listener = logging.handlers.QueueListener(
             self.queue,
-            *[resolve_handler(h) for h in handlers],
+            *[get_handler(h) for h in handlers],
             respect_handler_level=respect_handler_level,
         )
 
@@ -117,7 +140,7 @@ class BackportQueueHandler(logging.handlers.QueueHandler):
         super().close()
 
 
-def resolve_handler(handler: str | logging.Handler) -> logging.Handler:
+def get_handler(handler: str | logging.Handler) -> logging.Handler:
     if isinstance(handler, str):
         if (instance := get_handler_by_name(handler)) is not None:
             return instance
@@ -127,7 +150,7 @@ def resolve_handler(handler: str | logging.Handler) -> logging.Handler:
 
 def get_handler_by_name(name: str) -> logging.Handler | None:
     try:
-        # Python 3.12+
+        # TODO: (python>=3.12) replace with:
         return logging.getHandlerByName(name)
     except AttributeError:
         return logging._handlers.get(name)

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import typing_extensions as typing
+
 import numpy as np
-from mealpy import Optimizer
+import mealpy
 
 
 # TODO: review
-class OriginalDDS(Optimizer):
+class OriginalDDS(mealpy.Optimizer):
     """
     Dynamically Dimensioned Search (Tolson & Shoemaker, 2007)
     https://doi.org/10.1029/2005WR004723
@@ -65,17 +67,21 @@ class OriginalDDS(Optimizer):
             return new.fitness <= current.fitness
         return new.fitness >= current.fitness
 
+    @typing.override
     def evolve(self, epoch: int) -> None:
         best = self.pop[0]
 
         # Choose the dimensions to perturb; probability decays from 1 to 0
         p = 1.0 - np.log(epoch) / np.log(self.epoch)
+        # FIXME: use binomial instead
         mask = self.generator.random(self.problem.n_dims) < p
         if not mask.any():
             mask[self.generator.integers(self.problem.n_dims)] = True
 
         # Perturb the current best in the selected dimensions
         x_new = best.solution.copy()
+        # FIXME: how did this become a python list?
+        # x_new = np.array(x_new)
         x_new[mask] += self.sigma[mask] * self.generator.standard_normal(
             int(mask.sum())
         )

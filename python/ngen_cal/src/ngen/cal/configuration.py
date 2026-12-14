@@ -4,7 +4,7 @@ import os
 
 #Typing, datamodel
 from pydantic import env_settings
-from pydantic import Field, DirectoryPath, validator, BaseSettings
+from pydantic import Field, DirectoryPath, validator, BaseSettings, BaseModel
 from pathlib import Path
 from typing_extensions import Literal
 from typing import Any, Dict, Optional, List, Union, Final
@@ -23,6 +23,7 @@ class General(BaseSettings):
     #required fields
     strategy: Union[Estimation, Sensitivity] = Field(discriminator='type')
     iterations: int
+    max_workers: int = 1
     #Fields with reasonable defaults
     restart: bool = False
     start_iteration: PosInt = 0

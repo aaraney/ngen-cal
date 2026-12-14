@@ -237,24 +237,5 @@ def main(general: General, model_conf: Mapping[str, Any]):
 
 
 if __name__ == "__main__":
-
-
-    import argparse
-
-    # get the command line parser
-    parser = argparse.ArgumentParser(
-        description='Calibrate catchments in NGEN NWM architecture.')
-    parser.add_argument('config_file', type=Path,
-                        help='The configuration yaml file for catchments to be operated on')
-
-    args = parser.parse_args()
-
-    with open(args.config_file) as file:
-        conf = yaml.safe_load(file)
-
-    general = General(**conf['general'])
-    # change directory to workdir
-    chdir(general.workdir)
-
-    #model = Model(model=conf['model']).model
-    main(general, conf['model'])
+    from ngen.cal import main as refactored
+    raise SystemExit(refactored.main())

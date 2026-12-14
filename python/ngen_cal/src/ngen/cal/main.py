@@ -9,9 +9,13 @@ import os
 import pathlib
 import queue
 import shutil
+import threading
 import types
+import typing as ty
+import warnings
 
 import mealpy
+import numpy as np
 import pandas as pd
 import typing_extensions as typing
 import yaml
@@ -19,12 +23,13 @@ from ngen.config import realization
 
 from ngen.cal import _plugin_system as plugin_system
 from ngen.cal import configuration
+from ngen.cal import ngen as mod_ngen
 
 # NOTE: exception to the import rule b.c. its used so often.
 from ngen.cal._logging import log
 
 if typing.TYPE_CHECKING:
-    import numpy as np
+    import hypy
     import numpy.typing as npt
     from ngen.config.formulation import Formulation
 
@@ -46,13 +51,17 @@ def parse_args(args: collections.abc.Iterable[str] | None = None) -> Args:
     return parser.parse_args(args=args, namespace=Args())
 
 
-def parse_config(parsed: Args) -> tuple[configuration.General, configuration.Model]:
+def load_config(parsed: Args) -> dict[str, object]:
     with open(parsed.config_file) as file:
-        conf = yaml.safe_load(file)
+        return yaml.safe_load(file)
 
-    general = configuration.General.parse_obj(conf["general"])
-    model = configuration.Model.parse_obj(conf["model"])
-    return general, model
+
+def load_general_config(conf: dict[str, object]) -> configuration.General:
+    return configuration.General.parse_obj(conf["general"])
+
+
+def load_model_config(conf: dict[str, object]) -> configuration.Model:
+    return configuration.Model.parse_obj(conf)
 
 
 def validate_general_config(general: configuration.General) -> None:
@@ -85,7 +94,6 @@ def initialize_plugins(
     plugins: list[typing.Callable | types.ModuleType],
 ) -> plugin_system.PluginManager:
     plugin_manager = plugin_system.setup_plugin_manager(plugins)
-    log.info(loaded_plugins_as_str(plugin_manager))
     return plugin_manager
 
 
@@ -103,7 +111,11 @@ def loaded_plugins_as_str(pm: plugin_system.PluginManager) -> str:
 
         plugins.append(name)
 
-    return f"Plugins Loaded: {', '.join(plugins)}"
+    return f"{', '.join(plugins)}" if plugins else "none loaded"
+
+
+def log_loaded_plugins(prefix: str, pm: plugin_system.PluginManager) -> None:
+    log.info(f"{prefix} plugins: {loaded_plugins_as_str(pm)}")
 
 
 def setup_model_plugins(plugins: list[typing.Callable]) -> ModelPluginDispatcher:
@@ -118,10 +130,6 @@ def setup_model_plugins(plugins: list[typing.Callable]) -> ModelPluginDispatcher
     return plugin_manager
 
 
-if typing.TYPE_CHECKING:
-    from ngen.cal import ngen as mod_ngen
-
-
 def register_internal_model_plugins(
     plugin_manager: ModelPluginDispatcher,
     model: mod_ngen.NgenBase,
@@ -134,11 +142,6 @@ def register_internal_model_plugins(
     # observations
     plugin_manager.register(UsgsObservations())
 
-
-if typing.TYPE_CHECKING:
-    import hypy
-
-    from ngen.cal import ngen as mod_ngen
 
 # TODO: need a transformation
 
@@ -219,7 +222,8 @@ class VariableID:
     name: str
     zone: Zone
 
-    _id_str_delim: typing.ClassVar[str] = "::"
+    # FIXME: fix imports
+    _id_str_delim: ty.ClassVar[str] = "::"
 
     def as_id_str(self) -> str:
         return f"{self.zone.as_str()}{self._id_str_delim}{self.model}{self._id_str_delim}{self.name}"
@@ -327,35 +331,26 @@ def update_module(module: Formulation, parameter: ModelVariableValue) -> bool:
     return True
 
 
-# FIXME: remove
-def todo() -> typing.Never:
-    raise RuntimeError("todo")
+def _pool_base_or_path(path: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    if isinstance(path, WorkDirPool):
+        return path.base_dir
+    return path
 
 
-def _pool_base_or_path(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
-    if isinstance(workdir, WorkDirPool):
-        return workdir.base_dir
-    return workdir
+def path_model_variables_log(dir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(dir) / "ngen_cal_bmi_parameter_df_state.parquet"
 
 
-def path_model_variables_log(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
-    return _pool_base_or_path(workdir) / "ngen_cal_bmi_parameter_df_state.parquet"
+def path_decision_variables_log(dir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(dir) / "ngen_cal_parameter_df_state.parquet"
 
 
-def path_decision_variables_log(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
-    return _pool_base_or_path(workdir) / "ngen_cal_parameter_df_state.parquet"
+def path_objective_log(dir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(dir) / "objective_log.txt"
 
 
-def path_objective_log(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
-    return _pool_base_or_path(workdir) / "objective_log.txt"
-
-
-def path_best_params(workdir: pathlib.Path | WorkDirPool) -> pathlib.Path:
-    return _pool_base_or_path(workdir) / "best_params.txt"
-
-
-def _update_objective_log(writer: io.TextIOBase, iteration: int, score: float) -> None:
-    writer.write(f"{iteration}, {score}\n")
+def path_best_params(dir: pathlib.Path | WorkDirPool) -> pathlib.Path:
+    return _pool_base_or_path(dir) / "best_params.txt"
 
 
 def update_objective_log(
@@ -365,11 +360,13 @@ def update_objective_log(
         _update_objective_log(fp, iteration, score)
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class BestScore:
-    current_iteration: int
-    best_iteration: int
-    best_iteration_score: float
+def _update_objective_log(writer: io.TextIOBase, iteration: int, score: float) -> None:
+    writer.write(f"{iteration}, {score}\n")
+
+
+def write_best_params(workdir: pathlib.Path | WorkDirPool, score: BestScore) -> None:
+    with open(path_best_params(workdir), "w+") as fp:
+        _write_best_params(fp, score)
 
 
 def _write_best_params(writer: io.TextIOBase, score: BestScore) -> None:
@@ -380,9 +377,19 @@ def _write_best_params(writer: io.TextIOBase, score: BestScore) -> None:
     )
 
 
-def write_best_params(workdir: pathlib.Path | WorkDirPool, score: BestScore) -> None:
-    with open(path_best_params(workdir), "w+") as fp:
-        _write_best_params(fp, score)
+@dataclasses.dataclass(frozen=True, slots=True)
+class BestScore:
+    current_iteration: int
+    best_iteration: int
+    best_iteration_score: float
+
+    @classmethod
+    def from_score(cls, current_iteration: int, score: Score) -> typing.Self:
+        return cls(
+            current_iteration=current_iteration,
+            best_iteration=score.iteration,
+            best_iteration_score=score.score,
+        )
 
 
 def _read_best_params(reader: io.TextIOBase) -> BestScore:
@@ -406,44 +413,38 @@ def read_decision_variables_log(path: pathlib.Path | WorkDirPool) -> pd.DataFram
     return pd.read_parquet(path_decision_variables_log(path))
 
 
-def update_decision_variables_log(path: pathlib.Path | WorkDirPool) -> pd.DataFrame:
-    return pd.read_parquet(path_decision_variables_log(path))
-
-
-# updated = update_parameters_log(old, new, iteration)
-# updated.to_parquet(path)
-
-
-def _write_parameters_log(
-    path: pathlib.Path, new: pd.DataFrame, iteration: int
-) -> None:
-    old = pd.read_parquet(path)
-    updated = update_model_variables_log(old, new, iteration)
-    updated.to_parquet(path)
-
-
-def write_parameters_log(pool: WorkDirPool, new: pd.DataFrame, iteration: int) -> None:
-    # update_parameters_log(
-    # pool.base_dir
-    ...
-
-
 def update_model_variables_log(
-    path: pathlib.Path | WorkDirPool, new: pd.DataFrame, iteration: int
+    path: pathlib.Path | WorkDirPool,
+    new: pd.DataFrame,
+    iteration: int,
 ) -> pd.DataFrame:
-    old = read_model_variables_log(path)
-    return _update_model_variables_log(old, new, iteration)
+    path = path_model_variables_log(path)
+    old = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+    df = _update_parameter_log(old, new, iteration)
+    df.to_parquet(path)
+    return df
 
 
-def _update_model_variables_log(
+def update_decision_variables_log(
+    path: pathlib.Path | WorkDirPool,
+    new: pd.DataFrame,
+    iteration: int,
+) -> pd.DataFrame:
+    path = path_decision_variables_log(path)
+    old = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+    df = _update_parameter_log(old, new, iteration)
+    df.to_parquet(path)
+    return df
+
+
+def _update_parameter_log(
     old: pd.DataFrame, new: pd.DataFrame, iteration: int
 ) -> pd.DataFrame:
     import warnings
 
     if new.empty:
         return old
-    # TODO: add zone
-    join_cols = ["model", "param"]
+    join_cols = ["model", "param", "zone"]
     df = old if not old.empty else pd.DataFrame(columns=join_cols)  # ty: ignore[invalid-argument-type]
     # NOTE: this is a str _not_ an int
     col_name = str(iteration)
@@ -476,20 +477,20 @@ def _update_model_variables_log(
 def create_parameters_dataframe(
     parameters: typing.Iterable[ModelVariableValue],
 ) -> pd.DataFrame:
-    # TODO: add support for zones
     rows = []
     for parameter in parameters:
         rows.append(
             {
                 "model": parameter.model,
                 "param": parameter.name,
+                "zone": parameter.zone.as_str(),
                 "value": parameter.value,
             }
         )
     return pd.DataFrame(rows)
 
 
-def update_config(
+def update_realization(
     realization: realization.NgenRealization,
     parameters: typing.Iterable[ModelVariableValue],
 ) -> None:
@@ -534,8 +535,11 @@ class SearchSpace:
     def derived_model_variables(self) -> typing.Mapping[VariableID, Variable]:
         return self._derived_model_variables
 
-    def initial_values(self) -> list[float]:
-        return [var.init for var in self.decision_variables.values()]
+    def initial_values(self) -> np.ndarray[np.ndarray[np.float64]]:
+        # TODO: does not support algorithms with multiple starting solutions
+        return np.array(
+            [np.array([var.init for var in self.decision_variables.values()])]
+        )
 
     def decode_mealpy_solution(
         self,
@@ -543,6 +547,7 @@ class SearchSpace:
     ) -> typing.Iterable[ModelVariableValue]:
         for key, var_value in solution.items():
             var_id = VariableID.from_id_str(key)
+            log.debug(f"{type(var_value)=} {var_value=}")
             assert isinstance(var_value, np.floating), (
                 f"I think this should be a numpy float? {type(var_value)=} {var_value=}"
             )
@@ -625,6 +630,25 @@ SetParameters = dict[VariableID, SetParameter]
 UnsetParameters = dict[VariableID, mod_parameter.Parameter]
 
 
+def set_params_workaround(
+    set_params: SetParameters,
+) -> mod_parameter.SetParameters:
+    out: mod_parameter.SetParameters = {}
+    for key, value in set_params.items():
+        if key.name in out:
+            warnings.warn(
+                f"duplicate model variable names detected. {key.name}. this may cause undesirable results.",
+                UserWarning,
+                stacklevel=2,
+            )
+        # TODO: fix this
+        out[key.name] = mod_parameter.SetParameter(
+            value=value.value,
+            param=value.param,
+        )
+    return out
+
+
 def apply_transforms(
     values: ParameterValues,
     params: typing.Iterable[Variable],
@@ -633,22 +657,24 @@ def apply_transforms(
     out: ParameterValues = {}
     filtered_params = (p for p in params if p.zone == zone)
     set_params, unset_params = parameters(values, filtered_params)
+    set_params_maybe_duplicates = set_params_workaround(set_params)
     for name, param in set_params.items():
         # skip calibration only parameters
         if param.param.scope == mod_parameter.Scope.Cal:
             continue
-        # TODO: fix this
-        assert False, "TODO: expect to fail here"
-        value = param.param.apply_transform(set_params)
+        # QUESTION: should parameter transformations be aware of their zone?
+        # FIXME: requires more surgery. at the moment, within a "zone",
+        # parameters are identified by their _name_. this can lead to clashing.
+        # they should be identified by their model and name. for now, allow
+        # clashing but warn if its detected.
+        value = param.param.apply_transform(set_params_maybe_duplicates)
         out[name] = value
 
     for name, param in unset_params.items():
         assert param.scope != mod_parameter.Scope.Cal, (
             f"invariant: cal scoped parameter. {name}"
         )
-        # TODO: fix this
-        assert False, "TODO: expect to fail here"
-        value = param.apply_transform(set_params)
+        value = param.apply_transform(set_params_maybe_duplicates)
         out[name] = value
     return out
 
@@ -723,7 +749,7 @@ def create_workdir(parent: pathlib.Path | None = None) -> pathlib.Path:
     return workdir
 
 
-def ngen_log_path(workdir: pathlib.Path) -> pathlib.Path:
+def path_ngen_log(workdir: pathlib.Path) -> pathlib.Path:
     return workdir / "ngen.log"
 
 
@@ -762,7 +788,10 @@ class WorkDir:
 class WorkDirPool:
     base_dir: pathlib.Path = pathlib.Path(".")
 
-    _queue: queue.Queue[pathlib.Path] = dataclasses.field(default_factory=queue.Queue)
+    # TODO: could improve this
+    _stack: queue.LifoQueue[pathlib.Path | None] = dataclasses.field(
+        default_factory=queue.LifoQueue
+    )
 
     def __post_init__(self) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -775,8 +804,7 @@ class WorkDirPool:
     ) -> typing.Self:
         self = cls(base_dir=parent)
         for _ in range(size):
-            workdir = create_workdir(self.base_dir)
-            self._queue.put(workdir)
+            self._stack.put(None)
         return self
 
     @classmethod
@@ -787,10 +815,9 @@ class WorkDirPool:
     ) -> typing.Self:
         workdir = find_or_create_restart_workdir(parent)
         self = cls(base_dir=parent)
-        self._queue.put(workdir)
+        self._stack.put(workdir)
         for _ in range(size - 1):
-            workdir = create_workdir(self.base_dir)
-            self._queue.put(workdir)
+            self._stack.put(None)
         return self
 
     def acquire(
@@ -798,7 +825,9 @@ class WorkDirPool:
         timeout: float | None = None,
         clean_on_release: bool = False,
     ) -> WorkDir:
-        path = self._queue.get(timeout=timeout)
+        path = self._stack.get(timeout=timeout)
+        if path is None:
+            path = create_workdir(self.base_dir)
         return WorkDir(self, path, clean_on_release=clean_on_release)
 
     def _release(self, path: pathlib.Path, clean: bool = False) -> None:
@@ -808,7 +837,63 @@ class WorkDirPool:
                     shutil.rmtree(item)
                 else:
                     item.unlink()
-        self._queue.put(path)
+        self._stack.put(path)
+
+
+from mealpy.utils import agent as mealpy_agent
+
+
+# NOTE: this works, but I would rather not mess with mixins
+class TrackOptimizeStepMixin:
+    def update_global_best_agent(
+        self: mealpy.Optimizer,
+        pop: list[mealpy_agent.Agent],
+        save: bool = True,
+    ) -> list | tuple:
+        problem: NgenProblem = self.problem
+        pool = problem._workdir_pool
+
+        # NOTE: I _think_ this should be right in all cases?
+        # NOTE: may be off by 1?
+        base_iteration = self.nfe_counter - len(pop)
+        for i, agent in enumerate(pop):
+            iteration = base_iteration + i
+            decoded_solution = problem.decode_solution(agent.solution)
+            # only vars in decision space; no transforms applied
+            decision_variables = create_parameters_dataframe(
+                problem._search_space.decode_mealpy_solution(decoded_solution)
+            )
+            # model vars and decision vars in model scope; transformations applied
+            model_variables = create_parameters_dataframe(
+                problem._search_space.apply_mealpy_solution(decoded_solution)
+            )
+            # TODO: group updates
+            update_objective_log(pool, iteration, agent.target.fitness)
+            update_model_variables_log(pool, model_variables, iteration)
+            update_decision_variables_log(pool, decision_variables, iteration)
+
+        best_idx = self.get_index_best(pop, problem.minmax)
+        best_in_pop = pop[best_idx]
+        best_in_pop_interation = base_iteration + best_idx
+
+        sorted_pop, g_best = super().update_global_best_agent(pop, save)
+        g_best = typing.cast(mealpy_agent.Agent, g_best)
+
+        if best_in_pop.is_duplicate(g_best):
+            self.__g_best_nfe_count = best_in_pop_interation
+
+        # TODO:
+        write_best_params(
+            pool,
+            BestScore(
+                # NOTE: I _think_ this is right?
+                current_iteration=self.nfe_counter - 1,
+                best_iteration=self.__g_best_nfe_count,
+                best_iteration_score=best_in_pop.target.fitness,
+            ),
+        )
+
+        return sorted_pop, g_best
 
 
 @typing.final
@@ -821,15 +906,11 @@ class NgenProblem(mealpy.Problem):
         workdir_pool: WorkDirPool,
         plugins: ModelPluginDispatcher,
         eval_nexus: hypy.Nexus,
-        cmd: list[str],
+        cmd: str,
         objective_fn: typing.Callable[[pd.Series], float],
-        optimizer: mealpy.Optimizer,
         minmax: typing.Literal["min", "max"] = "min",
-        restart: bool = False,
-        workers: int = 1,
         **kwargs,
     ) -> None:
-        self._optimizer = optimizer
 
         self._realization = realization
         # FIXME: messy
@@ -845,46 +926,162 @@ class NgenProblem(mealpy.Problem):
         self._cmd = cmd
         self._workdir_pool = workdir_pool
         self._objective_fn = objective_fn
-        self._obs = obs
 
-        super().__init__(bounds=bounds, minmax=minmax, **kwargs)
+        # SAFETY: concurrent.futures.ThreadPoolExecutor guarantees that tasks
+        # are submitted in the order they are received.
+        self._nfe = 0
+        # NOTE: this isn't _strictly_ necessary b.c. GIL
+        self._nfe_mu = threading.Lock()
 
-    def starting_solutions(self) -> list[float]:
+        self._best_score: Score | None = None
+        self._best_score_mu = threading.Lock()
+
+        super().__init__(bounds=bounds, minmax=minmax, log_to=None, **kwargs)
+
+    def starting_solutions(self) -> np.ndarray[np.ndarray[np.float64]]:
         return self._search_space.initial_values()
 
     @typing.override
-    def obj_func(self, solution: np.ndarray) -> float:
-        import itertools
+    def obj_func_mixin_version(self, solution: np.ndarray) -> float:
+        with self._nfe_mu:
+            self._nfe += 1
+            nfe = self._nfe
 
-        s1, s2 = itertools.tee(self._search_space.decode_mealpy_solution(solution))
+        pool: typing.Final = self._workdir_pool
+        decoded_solution = self.decode_solution(solution)
 
+        # model vars and decision vars in model scope; transformations applied
+        update_config_iter = self._search_space.apply_mealpy_solution(decoded_solution)
+
+        # update realization
         realization = self._realization.copy(deep=True)
-        update_config(realization, s1)
+        update_realization(realization, update_config_iter)
 
-        with self._workdir_pool.acquire() as workdir:
-            with open(workdir.path / self._realization_path.name) as fp:
+        with pool.acquire() as workdir:
+            # write realization
+            with open(workdir.path / self._realization_path.name, "w") as fp:
                 fp.write(realization.json(by_alias=True, exclude_none=True))
 
+            # run model; unblocks other `obj_func` calls in threading mode
             run_command(self._cmd, workdir.path)
 
-            # TODO:
+            # TODO: add job meta parameter
+            # get output
             sim = self._plugins.ngen_cal_model_output(self._eval_nexus)
-            value = self._objective_fn(sim)
 
-            # NOTE: consider putting this on its own thread
-            new = create_parameters_dataframe(s2)
-            write_parameters_log(self._workdir_pool)
-            write_best_params
-            update_objective_log
+            # score run
+            score = self._objective_fn(sim)
 
-            # NOTE: need some way to get the iteration
-            self._plugins.ngen_cal_model_iteration_finish
+            self._plugins.ngen_cal_model_iteration_finish(
+                nfe,
+                JobMeta(
+                    root_dir=pool.base_dir,
+                    workdir=workdir.path,
+                    log_file=path_ngen_log(workdir.path),
+                ),
+            )
+        return score
 
-        return value
+    def increment_iteration(self) -> int:
+        with self._nfe_mu:
+            iteration = self._nfe
+            self._nfe += 1
+        return iteration
+
+    @typing.override
+    def obj_func(self, solution: np.ndarray) -> float:
+        iteration = self.increment_iteration()
+
+        pool: typing.Final = self._workdir_pool
+        decoded_solution = self.decode_solution(solution)
+
+        # model vars and decision vars in model scope; transformations applied
+        update_config_iter, model_variables_iter = itertools.tee(
+            self._search_space.apply_mealpy_solution(decoded_solution)
+        )
+
+        # update realization
+        realization = self._realization.copy(deep=True)
+        update_realization(realization, update_config_iter)
+
+        with pool.acquire() as workdir:
+            # write realization
+            with open(workdir.path / self._realization_path.name, "w") as fp:
+                fp.write(realization.json(by_alias=True, exclude_none=True))
+
+            # run model; unblocks other `obj_func` calls in threading mode
+            run_command(self._cmd, workdir.path)
+
+            # TODO: add job meta parameter
+            # get output
+            sim = self._plugins.ngen_cal_model_output(self._eval_nexus)
+
+            # score run
+            score = self._objective_fn(sim)
+
+            self._plugins.ngen_cal_model_iteration_finish(
+                iteration,
+                JobMeta(
+                    root_dir=pool.base_dir,
+                    workdir=workdir.path,
+                    log_file=path_ngen_log(workdir.path),
+                ),
+            )
+
+        # only vars in decision space; no transforms applied
+        decision_variables = create_parameters_dataframe(
+            self._search_space.decode_mealpy_solution(decoded_solution)
+        )
+        # model vars and decision vars in model scope; transformations applied
+        model_variables = create_parameters_dataframe(model_variables_iter)
+
+        # NOTE: these could interleave
+        update_objective_log(pool, iteration, score)
+        update_model_variables_log(pool, model_variables, iteration)
+        update_decision_variables_log(pool, decision_variables, iteration)
+
+        iter_score = Score(iteration=iteration, score=score)
+        best = self.global_best_score(iter_score)
+        write_best_params(pool, BestScore.from_score(iteration, best))
+        return score
+
+    def global_best_score(self, score: Score) -> Score:
+        with self._best_score_mu:
+            g_best = self._best_score
+            if g_best is None:
+                self._best_score = score
+                g_best = score
+
+        return g_best.best(score, self.minmax)
+
+
+import math
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Score:
+    iteration: int
+    score: float
+
+    def best(self, other: Score, minmax: typing.Literal["min", "max"]) -> Score:
+        if math.isnan(other.score):
+            return self
+        if math.isnan(self.score):
+            return other
+        pick = min if minmax == "min" else max
+        return pick(self, other, key=lambda s: s.score)
+
+
+# NOTE: obsoletes ngen.cal.meta.JobMeta
+@dataclasses.dataclass(frozen=True, slots=True)
+class JobMeta:
+    root_dir: pathlib.Path
+    workdir: pathlib.Path
+    log_file: pathlib.Path
 
 
 def run_command(
-    cmd: list[str],
+    cmd: str,
     workdir: pathlib.Path,
     log_file: pathlib.Path | None = None,
 ) -> None:
@@ -892,7 +1089,7 @@ def run_command(
     import subprocess
 
     if log_file is None:
-        log_file = ngen_log_path(workdir)
+        log_file = path_ngen_log(workdir)
     with open(log_file, "a+") as fp:
         # TODO: check if shell really needs to be on
         subprocess.check_call(cmd, stdout=fp, stderr=fp, shell=True, cwd=workdir)
@@ -926,17 +1123,18 @@ def curry_objective_function(
 
         # Evaluate custom objective function providing simulated, observed series
         return objective(df["obs_flow"], df["sim_flow"])
+        # NOTE: consider
+        # return objective(df.iloc[:, 0], df.iloc[:, 1])
 
     return calculate_objective_function
 
 
+def build_command(model: mod_model.ModelExec) -> str:
+    return f"{model.get_binary()} {model.get_args()}"
+
+
 # TODO: clean up params
-def setup_problem(
-    model: configuration.Model,
-    optimizer: mealpy.Optimizer,
-    workdir: pathlib.Path,
-    n_workers: int = 1,
-) -> NgenProblem:
+def setup_problem(model: configuration.Model, workdir_pool: WorkDirPool) -> NgenProblem:
     from ngen.cal.ngen import NgenUniform
 
     # setup_model_plugins
@@ -945,19 +1143,24 @@ def setup_problem(
     # get_obs
     # setup_parameters
     # update_realization
+    # setup_workdir
 
     # still lacking...
     # logging
-    # setup_workdir
     # restart
 
-    match inner := model.model:
+    inner = model.model.unwrap()
+    match inner:
         case NgenUniform():
             # setup plugins
             plugins = setup_model_plugins(
                 typing.cast(list[typing.Callable], inner.plugins)
             )
             register_internal_model_plugins(plugins, inner)
+            plugins.log_loaded()
+
+            # configure plugins
+            plugins.ngen_cal_model_configure(inner)
 
             # make a copy of the config file, just in case
             shutil.copy2(
@@ -1001,11 +1204,19 @@ def setup_problem(
             # if inner.params:
             search_space = SearchSpace.from_parameters(inner.params)
 
-            workdir_pool = (
-                WorkDirPool.from_restart(model.workdir, n_workers)
-                if model.restart
-                else WorkDirPool.new(workdir, n_workers)
+            return NgenProblem(
+                search_space=search_space,
+                realization_path=inner.realization,
+                realization=realization,
+                workdir_pool=workdir_pool,
+                plugins=plugins,
+                eval_nexus=eval_nexus,
+                cmd=build_command(inner),
+                objective_fn=objective_function,
+                minmax=target,
             )
+        case _:
+            raise RuntimeError(f"unsupported type: {type(inner)}")
 
 
 from ngen.cal import model as mod_model
@@ -1024,6 +1235,14 @@ def determine_evaluation_period(
     )
 
 
+def setup_workdir_pool(general: configuration.General) -> WorkDirPool:
+    return (
+        WorkDirPool.from_restart(general.workdir, general.max_workers)
+        if general.restart
+        else WorkDirPool.new(general.workdir, general.max_workers)
+    )
+
+
 def setup_optimizer(general: configuration.General) -> mealpy.Optimizer:
     from ngen.cal.strategy import Algorithm, Estimation
 
@@ -1032,9 +1251,12 @@ def setup_optimizer(general: configuration.General) -> mealpy.Optimizer:
             from ngen.cal import dds
 
             parameters = strategy.parameters or {}
+
             # TODO: extract parameter information from type signature for errors / warnings / validation
             # TODO: move all
             return dds.OriginalDDS(epoch=general.iterations, **parameters)
+            # class OriginalDDS(TrackOptimizeStepMixin, dds.OriginalDDS): ...
+            # return OriginalDDS(epoch=general.iterations, **parameters)
         case Estimation(algorithm=Algorithm.pso):
             from mealpy import PSO
 
@@ -1050,17 +1272,29 @@ def setup_logging(general: configuration.General) -> None:
     from ngen.cal._logging import configure_logging
 
     if general.log:
+        print("setting up logging")
         configure_logging(general.log_level)
 
 
+def optimizer_mode(
+    optimizer: mealpy.Optimizer, max_workers: int
+) -> typing.Literal["thread", "single"]:
+    if optimizer.is_parallelizable and max_workers > 1:
+        return "thread"
+    return "single"
+
+
+# NOTE: why are multiple work dirs made?
 def main(args: collections.abc.Iterable[str] | None = None) -> None:
     parsed = parse_args(args)
-    general, model = parse_config(parsed)
+    raw_config = load_config(parsed)
 
+    general = load_general_config(raw_config)
     validate_general_config(general)
     # setup logging as early as possible
     setup_logging(general)
 
+    model = load_model_config(raw_config)
     validate_model_config(model)
 
     pre_calibration_general_setup(general)
@@ -1070,19 +1304,33 @@ def main(args: collections.abc.Iterable[str] | None = None) -> None:
             general.plugins,
         )
     )
+    log_loaded_plugins("general", general_plugin_manager)
     # setup plugins
     general_plugin_manager.hook.ngen_cal_configure(config=general)
 
-    # TODO: handle restart
-    problem = setup_problem(model)
+    # setup workdirs
+    workdir_pool = setup_workdir_pool(general)
+
     # NOTE: maybe something like this?
     optimizer = setup_optimizer(general)
-    optimizer.solve(problem, starting_solutions=problem.starting_solutions())
+    # TODO: handle restart
+    problem = setup_problem(model, workdir_pool)
+
+    # TODO:
+
+    # TODO: get n_workers?
+    optimizer.solve(
+        problem,
+        # NOTE: decide how to handle this. does init just not apply here? e.g., optimizer.pop_size > 1
+        starting_solutions=problem.starting_solutions(),
+        n_workers=general.max_workers,
+        mode=optimizer_mode(optimizer, general.max_workers),
+        seed=general.random_seed,
+    )
     # validation()
 
 
 import concurrent.futures
-import threading
 
 _R = typing.TypeVar("_R")
 _P = typing.ParamSpec("_P")
@@ -1100,6 +1348,10 @@ class ModelPluginDispatcher:
     def __init__(
         self, intialize_plugins_fn: typing.Callable[[], pluggy.PluginManager]
     ) -> None:
+        # TODO: This means exceptions in the main thread must be caught and handled in order to signal threads to exit gracefully.
+        #       For this reason, it is recommended that ThreadPoolExecutor not be used for long-running tasks.
+        # link: https://docs.python.org/3/library/concurrent.futures.html#concurrent.futures.ThreadPoolExecutor
+
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="model_plugin_dispatcher",
@@ -1115,6 +1367,9 @@ class ModelPluginDispatcher:
             return hook(*args, **kwargs)
         # Blocks the caller; plugin exceptions re-raise in the calling thread.
         return self._executor.submit(hook, *args, **kwargs).result()
+
+    def log_loaded(self) -> None:
+        log_loaded_plugins("model", self._plugin_manager)
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         self._executor.shutdown(wait, cancel_futures=cancel_futures)

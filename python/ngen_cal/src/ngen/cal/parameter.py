@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from typing import Union
 
 
+# TODO: change theses to decision_variable, both, model_variable
 class Scope(str, enum.Enum):
     Both = "both"
     Cal = "cal"
@@ -147,8 +148,8 @@ class SetParameter:
     param: Parameter
 
 
-SetParameters = Dict[str, SetParameter]
-UnsetParameters = Dict[str, Parameter]
+SetParameters = dict[str, SetParameter]
+UnsetParameters = dict[str, Parameter]
 
 
 def apply_transforms(
